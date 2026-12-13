@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.ammonite-sound-nanny"
+          path="/org/gnome/shell/extensions/ammonite-sound-nanny/">
+    <key name="paused" type="b">
+      <default>false</default>
+      <summary>Pause the sound output watchdog</summary>
+      <description>When true, the nanny still shows and switches output devices from its menu, but does not switch back when the output changes elsewhere.</description>
+    </key>
+    <key name="preferred-device" type="s">
+      <default>''</default>
+      <summary>Pinned output device</summary>
+      <description>Stable fingerprint "description|origin|port" of the output device the watchdog keeps active. Empty means pin the currently active output on the next ready state.</description>
+    </key>
+    <key name="poll-interval-seconds" type="i">
+      <range min="1" max="30"/>
+      <default>2</default>
+      <summary>Watchdog poll interval in seconds</summary>
+      <description>How often the nanny re-checks the active output, in addition to reacting to Gvc audio events.</description>
+    </key>
+  </schema>
+</schemalist>

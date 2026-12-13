@@ -1,0 +1,8 @@
+/* Ammonite Sound Nanny */
+.ammonite-sound-nanny-paused {
+  opacity: 0.4;
+}
+
+.ammonite-sound-nanny-status {
+  font-weight: bold;
+}
