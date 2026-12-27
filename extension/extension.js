@@ -21,6 +21,7 @@ const FAIL_WINDOW_MS = 15000;
 const BACKOFF_MS = 10000;
 const PROFILE_RETRY_LIMIT = 2;
 const PROFILE_SETTLE_MS = 2500;
+const PROFILE_TRANSITION_GRACE_MS = 1200;
 const PREF_AUDIO_CACHE_MS = 2000;
 
 import Gvc from 'gi://Gvc';
@@ -46,6 +47,13 @@ function fingerprint(device) {
     return [device.get_description() ?? '', device.get_origin() ?? '', devicePort(device)].join('|');
 }
 
+function fingerprintOrigin(fp) {
+    if (!fp)
+        return '';
+    const parts = fp.split('|');
+    return parts[1] ?? '';
+}
+
 function fingerprintLabel(fp) {
     const [desc, origin] = fp.split('|');
     if (!desc)
@@ -57,61 +65,6 @@ function deviceLabel(device) {
     const desc = device.get_description() ?? '';
     const origin = device.get_origin() ?? '';
     return origin ? desc + ' – ' + origin : desc;
-}
-
-function deviceCard(device) {
-    try {
-        return device?.card ?? null;
-    } catch (e) {
-        return null;
-    }
-}
-
-function cardKey(device) {
-    const card = deviceCard(device);
-    try {
-        const name = card?.get_name?.() ?? card?.name ?? '';
-        if (name)
-            return name;
-    } catch (e) {
-        // fall through to origin
-    }
-    return device?.get_origin?.() ?? '';
-}
-
-function cardProfile(device) {
-    const card = deviceCard(device);
-    try {
-        if (card?.profile)
-            return card.profile;
-    } catch (e) {
-        // ignore
-    }
-    try {
-        return device?.get_active_profile?.() ?? '';
-    } catch (e) {
-        return '';
-    }
-}
-
-function sameCard(a, b) {
-    if (!a || !b)
-        return false;
-    const ca = deviceCard(a);
-    const cb = deviceCard(b);
-    if (ca && cb) {
-        try {
-            if (ca.get_id && cb.get_id && ca.get_id() === cb.get_id())
-                return true;
-            if (ca.get_index && cb.get_index && ca.get_index() === cb.get_index())
-                return true;
-        } catch (e) {
-            // fall through
-        }
-    }
-    const ka = cardKey(a);
-    const kb = cardKey(b);
-    return Boolean(ka && kb && ka === kb);
 }
 
 function isSurroundProfile(profile) {
@@ -203,7 +156,7 @@ class NannyIndicator extends PanelMenu.Button {
         this._settings = settings;
         this._control = null;
         this._devices = new Map();          // id -> Gvc.MixerUIDevice
-        this._seenCardProfile = new Map();  // cardKey -> last observed active profile
+        this._seenCardProfile = new Map();  // cardName -> last observed card.profile
         this._activeId = null;
         this._signalIds = [];
         this._settingsIds = [];
@@ -216,10 +169,11 @@ class NannyIndicator extends PanelMenu.Button {
         this._syncingPause = false;
         this._internalSettingUpdate = false;
 
-        // Profile restore / fallback tracking
+        // Profile restore / transition / fallback tracking
         this._profileTarget = '';
         this._profileAttempts = 0;
         this._profileAttemptAt = 0;
+        this._transitionGraceUntil = 0;
 
         // Coordination with ammonite-preferred-audio
         this._prefAudioSink = '';
@@ -263,6 +217,7 @@ class NannyIndicator extends PanelMenu.Button {
                 this._profileTarget = this._settings.get_string('preferred-profile');
                 this._profileAttempts = 0;
                 this._profileAttemptAt = 0;
+                this._transitionGraceUntil = nowMs() + PROFILE_TRANSITION_GRACE_MS;
                 this._scheduleRefresh();
             }
         }));
@@ -273,12 +228,138 @@ class NannyIndicator extends PanelMenu.Button {
         this._updateUi();
     }
 
+    // --- Real Gvc.MixerCard helpers (never touch Gvc.MixerUIDevice.card gpointer!) ---
+
+    _getCards() {
+        try {
+            return this._control?.get_cards?.() ?? [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    _getSinks() {
+        try {
+            return this._control?.get_sinks?.() ?? [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    _streamForDevice(device) {
+        if (!this._control || !device)
+            return null;
+        try {
+            const st = this._control.get_stream_from_device?.(device);
+            if (st)
+                return st;
+        } catch (e) {
+            // ignore
+        }
+        try {
+            const sid = device.get_stream_id?.() ?? 0;
+            if (sid > 0)
+                return this._control.lookup_stream_id?.(sid) ?? null;
+        } catch (e) {
+            // ignore
+        }
+        return null;
+    }
+
+    _cardForDevice(device) {
+        if (!device)
+            return null;
+        const cards = this._getCards();
+        const stream = this._streamForDevice(device);
+        if (stream) {
+            const cidx = stream.get_card_index?.();
+            if (cidx !== undefined && cidx !== null) {
+                const byIdx = cards.find(c => c.get_index?.() === cidx);
+                if (byIdx)
+                    return byIdx;
+            }
+        }
+        const origin = device.get_origin?.() ?? '';
+        if (origin) {
+            const byName = cards.find(c => (c.get_name?.() ?? '') === origin);
+            if (byName)
+                return byName;
+        }
+        return null;
+    }
+
+    _findCardByKey(key) {
+        if (!key)
+            return null;
+        const cards = this._getCards();
+        return cards.find(c => (c.get_name?.() ?? '') === key) ?? null;
+    }
+
+    _cardKey(device) {
+        const c = this._cardForDevice(device);
+        if (c) {
+            const name = c.get_name?.() ?? '';
+            if (name)
+                return name;
+        }
+        return device?.get_origin?.() ?? '';
+    }
+
+    _cardProfile(device) {
+        const c = this._cardForDevice(device);
+        if (c?.profile)
+            return c.profile;
+        try {
+            return device?.get_active_profile?.() ?? '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    _sameCardAsCard(device, card) {
+        if (!device || !card)
+            return false;
+        const dc = this._cardForDevice(device);
+        if (dc)
+            return dc.get_index?.() === card.get_index?.();
+        const ck = this._cardKey(device);
+        return Boolean(ck && ck === (card.get_name?.() ?? ''));
+    }
+
+    _activeSinkAndDeviceForCard(card) {
+        if (!card || !this._control)
+            return {stream: null, device: null};
+        const cidx = card.get_index?.();
+        const sinks = this._getSinks();
+        const stream = sinks.find(s => s.get_card_index?.() === cidx) ?? null;
+        if (!stream)
+            return {stream: null, device: null};
+        let device = null;
+        try {
+            device = this._control.lookup_device_from_stream?.(stream) ?? null;
+        } catch (e) {
+            device = null;
+        }
+        if (!device) {
+            const sid = stream.get_id?.();
+            for (const d of this._devices.values()) {
+                if (d.get_stream_id?.() === sid) {
+                    device = d;
+                    break;
+                }
+            }
+        }
+        return {stream, device};
+    }
+
+    // --- Preference persistence ---
+
     _setPreference(device, profileOverride = null) {
         if (!this._settings || !device)
             return;
         const fp = fingerprint(device);
-        const ck = cardKey(device);
-        const prof = profileOverride !== null ? profileOverride : cardProfile(device);
+        const ck = this._cardKey(device);
+        const prof = profileOverride !== null ? profileOverride : this._cardProfile(device);
         this._internalSettingUpdate = true;
         try {
             if (this._settings.get_string('preferred-device') !== fp)
@@ -293,6 +374,25 @@ class NannyIndicator extends PanelMenu.Button {
         if (ck && prof)
             this._seenCardProfile.set(ck, prof);
     }
+
+    _setCardProfilePreference(card, profile) {
+        if (!this._settings || !card || !profile)
+            return;
+        const ck = card.get_name?.() ?? '';
+        this._internalSettingUpdate = true;
+        try {
+            if (ck && this._settings.get_string('preferred-card') !== ck)
+                this._settings.set_string('preferred-card', ck);
+            if (this._settings.get_string('preferred-profile') !== profile)
+                this._settings.set_string('preferred-profile', profile);
+        } finally {
+            this._internalSettingUpdate = false;
+        }
+        if (ck)
+            this._seenCardProfile.set(ck, profile);
+    }
+
+    // --- Coordination with ammonite-preferred-audio ---
 
     _readPreferredAudioSink() {
         const now = nowMs();
@@ -321,14 +421,8 @@ class NannyIndicator extends PanelMenu.Button {
     }
 
     _streamNameForDevice(device) {
-        if (!this._control || !device)
-            return '';
-        try {
-            const stream = this._control.get_stream_from_device?.(device);
-            return stream?.get_name?.() ?? stream?.name ?? '';
-        } catch (e) {
-            return '';
-        }
+        const stream = this._streamForDevice(device);
+        return stream?.get_name?.() ?? stream?.name ?? '';
     }
 
     _isPreferredAudioTarget(device) {
@@ -340,14 +434,9 @@ class NannyIndicator extends PanelMenu.Button {
     }
 
     _pruneRemovedCards() {
-        const presentCards = new Set();
-        for (const d of this._devices.values()) {
-            const ck = cardKey(d);
-            if (ck)
-                presentCards.add(ck);
-        }
+        const present = new Set(this._getCards().map(c => c.get_name?.() ?? '').filter(Boolean));
         for (const ck of [...this._seenCardProfile.keys()]) {
-            if (!presentCards.has(ck))
+            if (!present.has(ck))
                 this._seenCardProfile.delete(ck);
         }
     }
@@ -419,6 +508,14 @@ class NannyIndicator extends PanelMenu.Button {
             if (d)
                 return d;
         }
+        // Fallback: derive from default sink if active-output-update hasn't fired yet
+        try {
+            const defSink = this._control?.get_default_sink?.();
+            if (defSink)
+                return this._control.lookup_device_from_stream?.(defSink) ?? null;
+        } catch (e) {
+            // ignore
+        }
         return null;
     }
 
@@ -436,22 +533,27 @@ class NannyIndicator extends PanelMenu.Button {
                 }
             }
         }
-        const wantOrigin = prefCard || (fp ? fp.split('|')[1] ?? '' : '');
-        if (wantOrigin) {
+        const wantCard = prefCard || fingerprintOrigin(fp);
+        if (wantCard) {
+            const cardObj = this._findCardByKey(wantCard);
+            if (cardObj) {
+                const {device} = this._activeSinkAndDeviceForCard(cardObj);
+                if (device)
+                    return device;
+            }
             for (const d of this._devices.values()) {
-                if (cardKey(d) === wantOrigin || (d.get_origin() ?? '') === wantOrigin)
+                if (this._cardKey(d) === wantCard || (d.get_origin() ?? '') === wantCard)
                     return d;
             }
         }
         return null;
     }
 
-    _maybeRestoreProfile(device, wantProfile) {
-        const card = deviceCard(device);
-        const ck = cardKey(device);
+    _maybeRestoreProfile(card, wantProfile) {
         if (!card || !wantProfile)
             return false;
-        const curProfile = cardProfile(device);
+        const ck = card.get_name?.() ?? '';
+        const curProfile = card.profile ?? '';
         if (curProfile === wantProfile) {
             this._profileAttempts = 0;
             this._profileTarget = '';
@@ -478,14 +580,15 @@ class NannyIndicator extends PanelMenu.Button {
                     console.log('ammonite-sound-nanny: surround profile ' + wantProfile +
                         ' failed to start on ' + ck + '; falling back to ' + fallback);
                     card.change_profile(fallback);
-                    this._setPreference(device, fallback);
+                    this._transitionGraceUntil = now + PROFILE_TRANSITION_GRACE_MS;
+                    this._setCardProfilePreference(card, fallback);
                 } else {
                     console.log('ammonite-sound-nanny: surround profile ' + wantProfile +
                         ' failed to start on ' + ck + '; keeping ' + curProfile);
-                    this._setPreference(device, curProfile);
+                    this._setCardProfilePreference(card, curProfile);
                 }
             } else {
-                this._setPreference(device, curProfile);
+                this._setCardProfilePreference(card, curProfile);
             }
             this._profileAttempts = 0;
             this._profileTarget = '';
@@ -494,9 +597,55 @@ class NannyIndicator extends PanelMenu.Button {
 
         this._profileAttempts++;
         this._profileAttemptAt = now;
+        this._transitionGraceUntil = now + PROFILE_TRANSITION_GRACE_MS;
         console.log('ammonite-sound-nanny: restoring profile ' + wantProfile + ' on ' + ck);
         card.change_profile(wantProfile);
         return true;
+    }
+
+    _enforceCardOrDevice(prefCardObj, fallbackTarget) {
+        const now = nowMs();
+        if (now < this._backoffUntil || now < this._transitionGraceUntil)
+            return;
+        if (now - this._lastEnforce < MIN_ENFORCE_GAP_MS)
+            return;
+
+        // Prefer switching to the pinned card's CURRENT active stream/device so we
+        // never accidentally force a card on AC-3/DTS back to an inactive iec958-stereo port.
+        let targetDevice = null;
+        let targetStream = null;
+        let label = '';
+        if (prefCardObj) {
+            const cur = this._activeSinkAndDeviceForCard(prefCardObj);
+            targetStream = cur.stream;
+            targetDevice = cur.device;
+            label = targetDevice ? deviceLabel(targetDevice) : (prefCardObj.get_name?.() ?? 'preferred card');
+        }
+        if (!targetDevice && !targetStream && fallbackTarget) {
+            targetDevice = fallbackTarget;
+            label = deviceLabel(fallbackTarget);
+        }
+        if (!targetDevice && !targetStream)
+            return;
+
+        if (this._failCount > 0 && now - this._failWindowStart > FAIL_WINDOW_MS)
+            this._failCount = 0;
+        if (this._failCount >= FAIL_LIMIT) {
+            this._backoffUntil = now + BACKOFF_MS;
+            this._failCount = 0;
+            console.log('ammonite-sound-nanny: output keeps drifting away from ' +
+                label + '; backing off 10 s');
+            return;
+        }
+        if (this._failCount === 0)
+            this._failWindowStart = now;
+        this._failCount++;
+        this._lastEnforce = now;
+        console.log('ammonite-sound-nanny: switching output back to ' + label);
+        if (targetStream)
+            this._control.set_default_sink(targetStream);
+        else if (targetDevice)
+            this._control.change_output(targetDevice);
     }
 
     _check(_reason) {
@@ -509,7 +658,7 @@ class NannyIndicator extends PanelMenu.Button {
         let prefCard = this._settings.get_string('preferred-card');
         let prefProfile = this._settings.get_string('preferred-profile');
 
-        if (!fp && active) {
+        if (!fp && !prefCard && active) {
             this._setPreference(active);
             fp = this._settings.get_string('preferred-device');
             prefCard = this._settings.get_string('preferred-card');
@@ -524,79 +673,107 @@ class NannyIndicator extends PanelMenu.Button {
         }
 
         if (!this._settings.get_boolean('paused') && (fp || prefCard)) {
-            const target = this._findPreferred(fp, prefCard);
-            if (active && target && sameCard(active, target)) {
-                const ck = cardKey(active);
-                const curProf = cardProfile(active);
-                const previouslySeen = this._seenCardProfile.get(ck) ?? '';
+            const wantCardKey = prefCard || fingerprintOrigin(fp);
+            const prefCardObj = this._findCardByKey(wantCardKey);
+            const now = nowMs();
 
-                if (this._profileTarget && curProf !== this._profileTarget) {
-                    // Explicit GSettings / restore in progress.
-                    this._maybeRestoreProfile(active, this._profileTarget);
-                } else if (!previouslySeen && prefProfile && curProf && curProf !== prefProfile) {
-                    // First observation after login or USB replug: restore remembered profile.
-                    this._maybeRestoreProfile(active, prefProfile);
-                } else if (active.get_id() !== target.get_id() || (curProf && curProf !== prefProfile)) {
-                    // Same card, profile/port changed while connected: intentional change -> follow it.
-                    if (curProf && curProf !== prefProfile) {
-                        console.log('ammonite-sound-nanny: following profile change on ' +
-                            ck + ' -> ' + curProf);
+            if (prefCardObj) {
+                const ck = prefCardObj.get_name?.() ?? wantCardKey;
+                const curCardProf = prefCardObj.profile ?? '';
+                const seenBefore = this._seenCardProfile.has(ck);
+
+                // 1. First sight of the pinned card after login or USB replug:
+                //    restore saved preferred-profile if it differs.
+                if (!seenBefore && prefProfile && curCardProf !== prefProfile &&
+                    cardHasProfile(prefCardObj, prefProfile)) {
+                    this._maybeRestoreProfile(prefCardObj, prefProfile);
+                    this._updateUi();
+                    return;
+                }
+
+                // 2. Explicit profile restore (from GSettings / ammonite-spdif-probe / login):
+                if (this._profileTarget) {
+                    if (curCardProf === this._profileTarget) {
+                        this._profileTarget = '';
+                        this._profileAttempts = 0;
+                        this._transitionGraceUntil = 0;
+                        this._seenCardProfile.set(ck, curCardProf);
+                        const {device: curDev} = this._activeSinkAndDeviceForCard(prefCardObj);
+                        if (active && this._sameCardAsCard(active, prefCardObj)) {
+                            this._setPreference(active, curCardProf);
+                        } else if (curDev) {
+                            this._setPreference(curDev, curCardProf);
+                            this._enforceCardOrDevice(prefCardObj, curDev);
+                        }
+                        this._updateUi();
+                        return;
                     }
-                    this._setPreference(active, curProf);
+                    // Still waiting for external pactl or our own change_profile to settle
+                    if (now < this._transitionGraceUntil) {
+                        this._updateUi();
+                        return;
+                    }
+                    this._maybeRestoreProfile(prefCardObj, this._profileTarget);
+                    this._updateUi();
+                    return;
+                }
+
+                // 3. Steady-state: if active output is on the pinned card (including portless AC-3!)
+                if (active && this._sameCardAsCard(active, prefCardObj)) {
+                    const lastSeen = this._seenCardProfile.get(ck) ?? '';
+                    if ((lastSeen && curCardProf && curCardProf !== lastSeen) ||
+                        (curCardProf && curCardProf !== prefProfile) ||
+                        fingerprint(active) !== fp) {
+                        if (curCardProf && curCardProf !== prefProfile) {
+                            console.log('ammonite-sound-nanny: following profile change on ' +
+                                ck + ' -> ' + curCardProf);
+                        }
+                        this._setPreference(active, curCardProf);
+                    } else {
+                        if (curCardProf)
+                            this._seenCardProfile.set(ck, curCardProf);
+                    }
                     this._failCount = 0;
                     this._backoffUntil = 0;
-                } else {
-                    if (ck && curProf)
-                        this._seenCardProfile.set(ck, curProf);
-                    this._failCount = 0;
-                    this._profileTarget = '';
-                    this._profileAttempts = 0;
-                }
-            } else if (active && target && target.get_id() !== active.get_id()) {
-                if (this._isPreferredAudioTarget(active)) {
-                    const sname = this._streamNameForDevice(active);
-                    if (this._lastYieldedSink !== sname) {
-                        this._lastYieldedSink = sname;
-                        console.log('ammonite-sound-nanny: yielding to ammonite-preferred-audio (' +
-                            deviceLabel(active) + ')');
+                } else if (active) {
+                    // Different card is active.
+                    if (this._isPreferredAudioTarget(active)) {
+                        const sname = this._streamNameForDevice(active);
+                        if (this._lastYieldedSink !== sname) {
+                            this._lastYieldedSink = sname;
+                            console.log('ammonite-sound-nanny: yielding to ammonite-preferred-audio (' +
+                                deviceLabel(active) + ')');
+                        }
+                        this._setPreference(active);
+                        this._failCount = 0;
+                        this._backoffUntil = 0;
+                    } else {
+                        // If the pinned card has no active sink yet (transient during profile swap),
+                        // wait rather than enforcing a stale port.
+                        const {stream: cardSink} = this._activeSinkAndDeviceForCard(prefCardObj);
+                        if (cardSink) {
+                            this._enforceCardOrDevice(prefCardObj, null);
+                        } else if (prefProfile && curCardProf !== prefProfile &&
+                                   cardHasProfile(prefCardObj, prefProfile)) {
+                            this._maybeRestoreProfile(prefCardObj, prefProfile);
+                        }
                     }
-                    this._setPreference(active);
-                    this._failCount = 0;
-                    this._backoffUntil = 0;
-                } else {
-                    if (prefProfile && cardProfile(target) !== prefProfile)
-                        this._maybeRestoreProfile(target, prefProfile);
-                    this._enforce(target);
                 }
-            } else if (target && active) {
-                this._failCount = 0;
+            } else {
+                // Fallback for cards not matched by name (e.g. virtual sinks)
+                const target = this._findPreferred(fp, prefCard);
+                if (target && active && target.get_id() !== active.get_id()) {
+                    if (this._isPreferredAudioTarget(active)) {
+                        this._setPreference(active);
+                    } else {
+                        this._enforceCardOrDevice(null, target);
+                    }
+                } else if (target && active) {
+                    this._failCount = 0;
+                }
             }
         }
         this._updateUi();
-    }
-
-    _enforce(target) {
-        const now = nowMs();
-        if (now < this._backoffUntil)
-            return;
-        if (now - this._lastEnforce < MIN_ENFORCE_GAP_MS)
-            return;
-        if (this._failCount > 0 && now - this._failWindowStart > FAIL_WINDOW_MS) {
-            this._failCount = 0;
-        }
-        if (this._failCount >= FAIL_LIMIT) {
-            this._backoffUntil = now + BACKOFF_MS;
-            this._failCount = 0;
-            console.log('ammonite-sound-nanny: output keeps drifting away from ' +
-                deviceLabel(target) + '; backing off 10 s');
-            return;
-        }
-        if (this._failCount === 0)
-            this._failWindowStart = now;
-        this._failCount++;
-        this._lastEnforce = now;
-        console.log('ammonite-sound-nanny: switching output back to ' + deviceLabel(target));
-        this._control.change_output(target);
     }
 
     _onPausedChanged() {
@@ -615,6 +792,7 @@ class NannyIndicator extends PanelMenu.Button {
             return;
         this._profileTarget = '';
         this._profileAttempts = 0;
+        this._transitionGraceUntil = 0;
         this._lastYieldedSink = '';
         this._setPreference(d);
         this._failCount = 0;
@@ -665,7 +843,7 @@ class NannyIndicator extends PanelMenu.Button {
             this._icon.remove_style_class_name('ammonite-sound-nanny-paused');
 
         const cur = active ? deviceLabel(active) : 'no active output';
-        const tag = shortProfileTag(cardProfile(active || target));
+        const tag = shortProfileTag(this._cardProfile(active || target));
         const suffix = tag ? ' [' + tag + ']' : '';
         let status;
         if (!this._ready())
