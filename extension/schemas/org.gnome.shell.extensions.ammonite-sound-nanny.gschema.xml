@@ -12,6 +12,16 @@
       <summary>Pinned output device</summary>
       <description>Stable fingerprint "description|origin|port" of the output device the watchdog keeps active. Empty means pin the currently active output on the next ready state.</description>
     </key>
+    <key name="preferred-card" type="s">
+      <default>''</default>
+      <summary>Pinned audio card identifier</summary>
+      <description>Card name or origin for the pinned output device, used to recognize intentional profile changes on the same card and restore the chosen profile after login or replug.</description>
+    </key>
+    <key name="preferred-profile" type="s">
+      <default>''</default>
+      <summary>Pinned card profile name</summary>
+      <description>Card profile (for example output:iec958-ac3-surround-51+input:mono-fallback) to keep active on the pinned card across logout/login and replug.</description>
+    </key>
     <key name="poll-interval-seconds" type="i">
       <range min="1" max="30"/>
       <default>2</default>
