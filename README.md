@@ -32,3 +32,25 @@ pw-metadata), extension/extension.js (panel UI).
 Tests: gjs -m tests/logic-test.js
        ~/.local/bin/sandbox-gui bash tests/pipewire-smoke.sh
 Build: run-build -- ./build-deb.sh
+
+## ammonite-preferred-audio
+
+Since 0.3.1-1 this package also ships /usr/bin/ammonite-preferred-audio and
+the user unit /usr/lib/systemd/user/ammonite-preferred-audio.service, which is
+wanted by wireplumber.service through
+/usr/lib/systemd/user/wireplumber.service.wants/. The daemon (originally
+webaugur/ammonite#36) remembers, separately for outputs and inputs, the device
+that was preferred and makes it the default again when it reconnects. It keeps
+its state in ~/.local/state/ammonite-preferred-audio/state.json.
+
+0.3.1-1 (ammonite-sound-nanny#2): the daemon parses the pw-dump --monitor
+stream and re-evaluates only when a Node or the "default" Metadata object
+changes, when a pending settle/recheck deadline passes, or at a 60 s safety
+re-check. PipeWire client churn, including the clients created by its own
+one-shot pw-dump, no longer wakes it. SIGTERM stops it promptly.
+
+A user-local copy in ~/.local/bin/ammonite-preferred-audio started by
+~/.config/systemd/user/ammonite-preferred-audio.service overrides the packaged
+unit, because ~/.config/systemd/user takes precedence over
+/usr/lib/systemd/user. Remove the user-local unit and script so only the
+packaged daemon runs.

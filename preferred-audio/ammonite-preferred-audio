@@ -1,0 +1,355 @@
+#!/usr/bin/python3
+# ammonite-preferred-audio: preferred audio device auto-switch (webaugur/ammonite#36)
+#
+# Remembers, per direction (output sink / input source), the user's preferred
+# device: the one that was primary the last time it was connected.
+#  * A user choice = default.configured.audio.{sink,source} in PipeWire's
+#    "default" metadata changes (GNOME Settings, quick settings, Ammonite Sound
+#    Nanny, wpctl, pactl). The fallback WirePlumber picks when a device
+#    disappears does NOT change default.configured.*, so it is never mistaken
+#    for a user choice.
+#  * When a device appears (reconnect / replug) and it ranks higher in the
+#    stack than the device that is currently default, it becomes the default
+#    again (wpctl set-default; streams that follow the default move with it).
+#  * If the user picked another device while the preferred one stayed
+#    connected, that new choice becomes the preference, so nothing switches.
+#  * A choice made while the preferred device is disconnected does not replace
+#    it; the preferred device still wins when it reconnects.
+#  * Appearing devices are checked after a short settle delay, and once more a
+#    couple of seconds later, so a Bluetooth headset still switching profile
+#    (HFP -> A2DP) is not grabbed too early or missed.
+# 2026-12-18  Indiana
+# 2026-12-29  Indiana: parse the pw-dump --monitor stream and ignore PipeWire
+#   client churn (including this daemon's own pw-dump), so it no longer wakes
+#   itself (webaugur/ammonite-sound-nanny#2). Now shipped by ammonite-sound-nanny.
+import json, os, subprocess, sys, time, signal, selectors
+
+SETTLE = float(os.environ.get("APA_SETTLE", "1.5"))
+RECHECK = float(os.environ.get("APA_RECHECK", "2.5"))
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                         "ammonite-preferred-audio")
+STATE = os.path.join(STATE_DIR, "state.json")
+KINDS = {
+    "sink":   {"classes": ("Audio/Sink", "Audio/Duplex"), "cur": "default.audio.sink",
+               "conf": "default.configured.audio.sink"},
+    "source": {"classes": ("Audio/Source", "Audio/Source/Virtual", "Audio/Duplex"),
+               "cur": "default.audio.source", "conf": "default.configured.audio.source"},
+}
+DRY = "--dry-run" in sys.argv
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=10,
+                          env=dict(os.environ, LC_ALL="C"))
+
+class Model:
+    """pref[k] = preferred device (last user choice made while it was connected,
+    or the device that was primary when it was last connected)."""
+    def __init__(self):
+        self.pref = {"sink": None, "source": None}
+        self.last_conf = {"sink": None, "source": None}
+        self.seen = {"sink": set(), "source": set()}
+        self.pending = {"sink": [], "source": []}
+        self.load()
+
+    def load(self):
+        try:
+            with open(STATE) as f:
+                d = json.load(f)
+            for k in KINDS:
+                self.pref[k] = d.get("preferred", {}).get(k)
+                self.last_conf[k] = d.get("last_configured", {}).get(k)
+            log("loaded state", json.dumps(self.pref))
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log("state load failed:", e)
+
+    def save(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"preferred": self.pref, "last_configured": self.last_conf}, f, indent=1)
+        os.replace(tmp, STATE)
+
+    def set_pref(self, kind, name, why):
+        if self.pref[kind] != name:
+            log("%s: preferred -> %s (%s)" % (kind, name, why))
+            self.pref[kind] = name
+
+def snapshot():
+    dump = json.loads(run(["pw-dump"]).stdout or "[]")
+    nodes, meta = {}, {}
+    for o in dump:
+        t = o.get("type")
+        if t == "PipeWire:Interface:Node":
+            p = (o.get("info") or {}).get("props") or {}
+            nodes[o["id"]] = (p.get("node.name"), p.get("media.class", ""))
+        elif t == "PipeWire:Interface:Metadata" and (o.get("props") or {}).get("metadata.name") == "default":
+            for md in o.get("metadata") or []:
+                v = md.get("value")
+                if isinstance(v, dict):
+                    v = v.get("name")
+                meta[md.get("key")] = v
+    present = {}
+    for k, spec in KINDS.items():
+        present[k] = dict((n, i) for i, (n, c) in nodes.items() if n and c in spec["classes"])
+    cur = dict((k, meta.get(spec["cur"])) for k, spec in KINDS.items())
+    conf = dict((k, meta.get(spec["conf"])) for k, spec in KINDS.items())
+    return present, cur, conf
+
+def set_default(kind, node_id, name):
+    if DRY:
+        log("[dry-run] would set default %s -> %s" % (kind, name))
+        return
+    r = run(["wpctl", "set-default", str(node_id)])
+    log("reconnect: set default %s -> %s (id %s) rc=%s %s" % (kind, name, node_id, r.returncode, r.stderr.strip()))
+
+def step(m):
+    now = time.time()
+    present, cur, conf = snapshot()
+    changed = False
+    for k in KINDS:
+        names = set(present[k])
+        gone = m.seen[k] - names
+        c = conf[k]
+        if c and c != m.last_conf[k]:
+            p = m.pref[k]
+            if p is None or p == c:
+                m.set_pref(k, c, "user choice")
+            elif p in names and (m.last_conf[k] is None or m.last_conf[k] in names):
+                # preferred device is connected and the user chose something else
+                m.set_pref(k, c, "user override while %s connected" % p)
+            else:
+                # the preferred device is disconnected, or the previously
+                # configured device just went away: this is not a choice made
+                # while the preferred device was connected, so keep it
+                log("%s: configured default -> %s while preferred %s is not connected; keeping preference" % (k, c, p))
+            m.last_conf[k] = c
+            changed = True
+        elif c and m.last_conf[k] is None:
+            m.last_conf[k] = c
+            changed = True
+        for n in sorted(names - m.seen[k]):
+            m.pending[k].append((now + SETTLE, n))
+            m.pending[k].append((now + SETTLE + RECHECK, n))
+            log("%s: device appeared: %s" % (k, n))
+        for n in sorted(gone):
+            log("%s: device removed: %s" % (k, n))
+        m.seen[k] = names
+    if changed:
+        m.save()
+    for k in KINDS:
+        due = [p for p in m.pending[k] if p[0] <= now]
+        m.pending[k] = [p for p in m.pending[k] if p[0] > now]
+        for _, n in due:
+            if n not in present[k] or m.pref[k] != n:
+                continue
+            if cur[k] != n:
+                log("%s: preferred device %s is back (current default %s)" % (k, n, cur[k]))
+                set_default(k, present[k][n], n)
+                cur[k] = n
+    return pending_delay(m)
+
+def pending_delay(m):
+    nxt = [p[0] for k in KINDS for p in m.pending[k]]
+    return (min(nxt) - time.time()) if nxt else None
+
+SAFETY = float(os.environ.get("APA_SAFETY", "60"))
+COALESCE = 0.25  # coalesce bursts of graph changes
+
+
+class Monitor:
+    """Long-lived pw-dump --monitor whose stream is parsed so that only
+    changes that can matter to the preference logic cause a re-evaluation.
+
+    Every pw-dump (including the one-shot dump in snapshot(), and dumps run by
+    other tools) shows up in this stream as a PipeWire client that appears and
+    disappears. The old loop re-ran step() for every message, so it woke itself
+    about twice a second. Now client, port, link, module and other churn is
+    ignored; only Node objects, the "default" Metadata object, and removals of
+    tracked objects mark the state dirty."""
+
+    def __init__(self):
+        self.proc = None
+        self.buf = ""
+        self.dec = json.JSONDecoder()
+        self.types = {}      # object id -> interface type
+        self.default_meta = set()  # ids of Metadata objects named "default"
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen(["pw-dump", "--monitor", "--no-colors"], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=dict(os.environ, LC_ALL="C"))
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        self.buf = ""
+        self.types.clear()
+        self.default_meta.clear()
+
+    def fileno(self):
+        return self.proc.stdout.fileno()
+
+    def stop(self):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            pass
+
+    def read(self):
+        """Read available output. Return (relevant, alive)."""
+        chunks = []
+        alive = True
+        while True:
+            try:
+                data = os.read(self.fileno(), 1 << 20)
+            except BlockingIOError:
+                break
+            except OSError:
+                data = b""
+            if not data:
+                alive = False
+                break
+            chunks.append(data)
+        return self._consume(chunks), alive
+
+    def _consume(self, chunks):
+        if chunks:
+            self.buf += b"".join(chunks).decode("utf-8", "replace")
+        relevant = False
+        i, n = 0, len(self.buf)
+        while True:
+            while i < n and self.buf[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            try:
+                arr, j = self.dec.raw_decode(self.buf, i)
+            except ValueError:
+                break  # incomplete JSON value; wait for more data
+            i = j
+            if isinstance(arr, list) and self._relevant(arr):
+                relevant = True
+        self.buf = self.buf[i:]
+        return relevant
+
+    def _relevant(self, arr):
+        relevant = False
+        for o in arr:
+            if not isinstance(o, dict):
+                continue
+            oid = o.get("id")
+            t = o.get("type")
+            if o.get("info") is None and t is None:
+                # removal: {"id": N, "info": null}
+                old = self.types.pop(oid, None)
+                if old == "PipeWire:Interface:Node" or oid in self.default_meta:
+                    relevant = True
+                self.default_meta.discard(oid)
+                continue
+            if t:
+                self.types[oid] = t
+            if t == "PipeWire:Interface:Node":
+                relevant = True
+            elif t == "PipeWire:Interface:Metadata":
+                name = (o.get("props") or {}).get("metadata.name")
+                if name == "default":
+                    self.default_meta.add(oid)
+                if oid in self.default_meta:
+                    relevant = True
+        return relevant
+
+
+def main():
+    m = Model()
+    if "--status" in sys.argv:
+        present, cur, conf = snapshot()
+        for k in KINDS:
+            print(k, "current:", cur[k], "configured:", conf[k], "preferred:", m.pref[k])
+            print("   present:", sorted(present[k]))
+        return
+    present, cur, conf = snapshot()
+    for k in KINDS:
+        if not m.pref[k]:
+            # prefer the configured default if it exists, else what is playing now
+            c = conf[k]
+            m.set_pref(k, c if (c and c in present[k]) else (cur[k] or c), "initial")
+        elif conf[k] and m.last_conf[k] and conf[k] != m.last_conf[k] and m.pref[k] in present[k]:
+            m.set_pref(k, conf[k], "changed while service was stopped")
+        if conf[k]:
+            m.last_conf[k] = conf[k]
+        m.seen[k] = set(present[k])
+    m.save()
+    log("watching; sinks:", sorted(present["sink"]), "sources:", sorted(present["source"]))
+
+    stop = {"v": False}
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
+    signal.signal(signal.SIGTERM, lambda *a: stop.__setitem__("v", True))
+    signal.signal(signal.SIGINT, lambda *a: stop.__setitem__("v", True))
+
+    mon = Monitor()
+    dirty = True
+    last_step = time.time()
+    while not stop["v"]:
+        if dirty:
+            time.sleep(COALESCE)  # coalesce bursts of graph changes
+            try:
+                mon.read()
+            except Exception as e:
+                log("monitor read error:", e)
+            try:
+                step(m)
+            except Exception as e:
+                log("step error:", e)
+            last_step = time.time()
+            dirty = False
+            continue
+        # Sleep until a relevant monitor event, a pending settle/recheck
+        # deadline, the safety re-check, or a signal.
+        waits = [max(0.05, last_step + SAFETY - time.time())]
+        pend = pending_delay(m)
+        if pend is not None:
+            waits.append(max(0.05, pend))
+        sel = selectors.DefaultSelector()
+        sel.register(mon.fileno(), selectors.EVENT_READ, "mon")
+        sel.register(wake_r, selectors.EVENT_READ, "sig")
+        try:
+            ev = sel.select(min(waits))
+        except InterruptedError:
+            ev = []
+        finally:
+            sel.close()
+        if not ev:
+            dirty = True  # pending deadline or safety re-check
+            continue
+        for key, _ in ev:
+            if key.data == "sig":
+                try:
+                    os.read(wake_r, 4096)
+                except (BlockingIOError, OSError):
+                    pass
+                continue
+            try:
+                relevant, alive = mon.read()
+            except Exception as e:
+                log("monitor read error:", e)
+                relevant, alive = True, True
+            if not alive:
+                log("pw-dump monitor exited; restarting")
+                mon.stop()
+                time.sleep(2)
+                mon.start()
+                dirty = True
+            elif relevant:
+                dirty = True
+    mon.stop()
+    log("stopped")
+
+
+if __name__ == "__main__":
+    main()
