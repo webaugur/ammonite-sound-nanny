@@ -1,9 +1,9 @@
 {
   "uuid": "ammonite-sound-nanny@webaugur.com",
   "name": "Ammonite Sound Nanny",
-  "description": "Top-panel sound output switcher and watchdog. Lists every output device with GNOME's own audio icons, switches and pins the output you pick, and switches back if the output port drifts. Includes a Pause Watchdog toggle.",
+  "description": "Top-panel sound output switcher and watchdog. Lists every output device with GNOME's own audio icons, pins the output you pick here or in GNOME's sound menus, and switches back if the output drifts on its own. Includes a Pause Watchdog toggle.",
   "shell-version": ["50"],
   "settings-schema": "org.gnome.shell.extensions.ammonite-sound-nanny",
   "url": "https://github.com/webaugur/ammonite",
-  "version": 1
+  "version": 2
 }

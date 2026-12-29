@@ -1,15 +1,15 @@
 Package: ammonite-sound-nanny
-Version: 0.2.1-1
+Version: 0.3.0-1
 Architecture: all
 Maintainer: David L Norris <ammonite@webaugur.com>
 Section: gnome
 Priority: optional
-Depends: gnome-shell (>= 50~), gnome-shell (<< 51~)
+Depends: gnome-shell (>= 50~), gnome-shell (<< 51~), pipewire-bin, pulseaudio-utils
 Description: Top-panel sound output switcher and watchdog for GNOME Shell 50
  Ammonite Sound Nanny adds a top-panel button that shows GNOME's own icon for
  the active sound output (speakers, headphones, headset, HDMI/DisplayPort...).
  .
  Its menu lists every output device; clicking one switches to it and pins it.
- The nanny then watches Gvc audio events and polls every few seconds, and
- switches back if the output drifts to another port. A "Pause Watchdog"
- toggle in the menu suspends enforcement.
+ Choosing an output in GNOME's own sound menus also pins it. The nanny watches
+ Gvc audio events and PipeWire's configured default, and switches back if the
+ output drifts on its own. A "Pause Watchdog" toggle suspends enforcement.

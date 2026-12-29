@@ -5,22 +5,37 @@
     <key name="paused" type="b">
       <default>false</default>
       <summary>Pause the sound output watchdog</summary>
-      <description>When true, the nanny still shows and switches output devices from its menu, but does not switch back when the output changes elsewhere.</description>
+      <description>When true, the nanny still shows and switches output devices from its menu, but does not switch back when the output drifts. Manual selections are still remembered.</description>
     </key>
     <key name="preferred-device" type="s">
       <default>''</default>
       <summary>Pinned output device</summary>
-      <description>Stable fingerprint "description|origin|port" of the output device the watchdog keeps active. Empty means pin the currently active output on the next ready state.</description>
+      <description>Fingerprint "description|origin|port" of the output device the watchdog keeps active. Empty means pin the currently active output on the next ready state.</description>
     </key>
     <key name="preferred-card" type="s">
       <default>''</default>
       <summary>Pinned audio card identifier</summary>
-      <description>Card name or origin for the pinned output device, used to recognize intentional profile changes on the same card and restore the chosen profile after login or replug.</description>
+      <description>Stable card name (for example alsa_card.pci-0000_03_00.1) of the pinned output. A card description is also accepted and is converted to the stable name of a usable card.</description>
     </key>
     <key name="preferred-profile" type="s">
       <default>''</default>
       <summary>Pinned card profile name</summary>
       <description>Card profile (for example output:iec958-ac3-surround-51+input:mono-fallback) to keep active on the pinned card across logout/login and replug.</description>
+    </key>
+    <key name="preferred-sink" type="s">
+      <default>''</default>
+      <summary>Pinned sink name</summary>
+      <description>PipeWire node name of the pinned output.</description>
+    </key>
+    <key name="profile-chosen" type="b">
+      <default>false</default>
+      <summary>Whether the user explicitly chose preferred-profile</summary>
+      <description>Digital (iec958) profiles are only restored when this is true.</description>
+    </key>
+    <key name="stereo-profiles" type="a{ss}">
+      <default>{}</default>
+      <summary>Last stereo profile chosen on each card</summary>
+      <description>Maps stable card names to the stereo profile to fall back to if a surround profile fails.</description>
     </key>
     <key name="poll-interval-seconds" type="i">
       <range min="1" max="30"/>

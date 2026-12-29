@@ -14,7 +14,7 @@ OUT=dist
 rm -rf build
 mkdir -p "$STAGE/DEBIAN" "$EXTD/schemas" "$STAGE/usr/share/doc/$PKG" "$OUT"
 
-install -m 644 extension/extension.js extension/metadata.json extension/stylesheet.css "$EXTD/"
+install -m 644 extension/*.js extension/metadata.json extension/stylesheet.css "$EXTD/"
 install -m 644 extension/schemas/*.gschema.xml "$EXTD/schemas/"
 glib-compile-schemas --strict "$EXTD/schemas"
 chmod 644 "$EXTD/schemas/gschemas.compiled"
